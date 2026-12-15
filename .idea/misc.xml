@@ -3,4 +3,5 @@
   <component name="Black">
     <option name="sdkName" value="Python 3.13 (NEL_KR)" />
   </component>
+  <component name="ProjectRootManager" version="2" project-jdk-name="Python 3.10 (NEL_KR)" project-jdk-type="Python SDK" />
 </project>

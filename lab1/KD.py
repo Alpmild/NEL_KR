@@ -3,11 +3,7 @@ import numpy as np
 NAME_ERROR = 'Ошибка KD'
 
 
-def kd(f, u0, t0, t1, h, a1, a2, a3, s=0.5):
-
-
-    u0 = u0.copy()
-
+def kd(f, u0, t0, t1, h, a1=1, a2=1, a3=1, s=0.5):
     h1 = h * s
     h2 = h * (1 - s)
 
@@ -31,3 +27,4 @@ def kd(f, u0, t0, t1, h, a1, a2, a3, s=0.5):
         u[i + 1] = np.array([x_new, y_new, z_new])
 
     return t, u
+
