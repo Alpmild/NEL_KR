@@ -4,7 +4,7 @@ from sprott_e.KD import kd as method, NAME_ERROR
 import numpy as np
 import matplotlib.pyplot as plt
 
-T = 2000
+T = 1000
 T_ERR = 2.0
 
 f = make_f()
@@ -32,7 +32,7 @@ if __name__ == '__main__':
     fig = plt.figure(figsize=(9, 7))
     ax = fig.add_subplot(111, projection='3d')
     for u0, c in zip(u0_list, colors):
-        _, traj = method(f, u0, 0.0, 40.0, 0.08)
+        _, traj = method(f, u0, 0.0, T, 0.01)
         u = to_numpy(traj)
 
         ax.plot(u[:, 0], u[:, 1], u[:, 2], lw=0.6, color=c, label=f'u0={u0}')
@@ -64,7 +64,7 @@ if __name__ == '__main__':
     plt.tight_layout()
     plt.show()
 
-    hs = 0.25 / 2.0 ** np.arange(6)
+    hs = 0.25 / 2.0 ** np.arange(5)
 
     # График ошибки от времени
     fig_e, ax_e = plt.subplots(figsize=(8, 6))

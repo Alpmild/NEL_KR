@@ -24,27 +24,30 @@ INT_BITS = 16
 FRAC_BITS = 64
 
 h = 0.001
-u0 = (0.1, 0.1, 0.1)
+u0 = (1, 1, 1)
 start_params = (1.0, 1.0, 1.0)
 
 N = 2_000_000
-transient = 0.6
+transient = 0.8
 MAX_PEAKS = 2000
 
-a1_values = np.linspace(0, 5, 1000)
-a2_values = np.linspace(0, 5, 1000)
+DIV_LIMIT = 2000.0
+CHECK_EVERY = 10000
+
+a1_values = np.linspace(0, 5, 100)
+a2_values = np.linspace(0, 5, 100)
 a3_values = np.linspace(0, 5, 100)
 
 parameters = [
-    ("a1", a1_values),
-    # ("a2", a2_values),
+    # ("a1", a1_values),
+    ("a2", a2_values),
     # ("a3", a3_values),
 ]
 
 variables = [
-    (0, "x", "X", (-2, 4)),
-    (1, "y", "Y", (-2, 4)),
-    (2, "z", "Z", (-2, 4)),
+    (0, "x", "X", None),
+    (1, "y", "Y", None),
+    (2, "z", "Z", None),
 ]
 
 save_folder = "bifurcation_single"
@@ -182,12 +185,15 @@ def scan(values, which):
     prev = [None, None, None]
     prev2 = [None, None, None]
 
-    sat_limit = 2.0 ** (INT_BITS - 1) - 2.0 ** (-FRAC_BITS)
-    div_threshold = 0.99 * sat_limit
+    # sat_limit = 2.0 ** (INT_BITS - 1) - 2.0 ** (-FRAC_BITS)
+    # div_threshold = 0.99 * sat_limit
+
+    div_threshold = DIV_LIMIT
 
     step_func = STEP_FUNCS[METHOD]
     t_start = time.perf_counter()
-    report_every = max(1, N // 10)
+    # report_every = max(1, N // 10)
+    report_every = CHECK_EVERY
 
     for step in range(N):
         if METHOD == "euler":
@@ -238,6 +244,17 @@ def scan(values, which):
         p = np.concatenate([np.full(counts[c, k], values[k]) for k in range(M)])
         xv = np.concatenate([buf[c, k, :counts[c, k]] for k in range(M)])
         result[c] = (p, xv)
+
+    xn, yn, zn = (v.to_numpy()[:, 0] for v in (x, y, z))
+    sel = (counts[0] == 0) & alive
+    for a, xx, yy, zz in zip(values[sel], xn[sel], yn[sel], zn[sel]):
+        print(f"a1={a:.4f}  x={xx:.6f}  y={yy:.6f}  z={zz:.6f}")
+
+    # print("alive:", alive.sum(), "из", M)
+    # no_peaks = values[counts[0] == 0]
+    # print("a1 без пиков по x:", no_peaks)
+    # print("из них живых:", values[(counts[0] == 0) & alive])
+
     return result
 
 
@@ -259,7 +276,8 @@ def plot_one(parameter_name, params, var_name, folder, ylim, mp, mx):
               f"(int={INT_BITS}, frac={FRAC_BITS}), переменная {var_name}")
     plt.legend(loc="best", markerscale=6)
     plt.xlim(min(params), max(params))
-    plt.ylim(*ylim)
+    if ylim is not None:
+        plt.ylim(*ylim)
 
     filepath = os.path.join(save_folder, folder,
                             f"{CASE_NAME}_{parameter_name}_{METHOD}.png")
