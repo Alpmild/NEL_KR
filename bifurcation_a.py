@@ -1,33 +1,27 @@
-"""Бифуркационные диаграммы Sprott case E в FixedNum.
+"""Бифуркационные диаграммы Sprott case E с фиксированной точкой.
 
 Для каждого метода и параметра:
   1. эталон: тот же метод, frac = REF_FRAC;
   2. для каждого fb из FRAC_LIST: расчёт и график (эталон + текущий fb).
 Файл: {save_folder}/{ось}/Case_E_{параметр}_{метод}_{fb}_frac.png
 Всего графиков: len(METHODS) * len(parameters) * len(variables) * len(FRAC_LIST).
+Траектории считаются параллельно в Numba. Первый вызов компилирует ядро.
+Крестиками показаны неподвижные состояния численного метода при залипании.
 """
-import importlib
 from collections import Counter
 import os
 import time
-from multiprocessing import Pool
 
 import numpy as np
 import matplotlib.pyplot as plt
 
+from sprott_e.bifurcation_kernel import DIVERGED, STATUS_NAMES, STUCK, decode_peaks, integrate
+
 # ============================================================
 # Настройки
 # ============================================================
-# имя метода -> (модуль в пакете sprott_e, функция). Поправьте под свои файлы.
-METHOD_IMPORTS = {
-    "euler":        ("sprott_e.Euler",       "euler"),
-    "euler_kromer": ("sprott_e.EulerKromer", "euler_kromer"),
-    "emp":          ("sprott_e.EMP",         "emp"),
-    "kd":           ("sprott_e.KD",          "kd"),
-    "rk4":          ("sprott_e.RK4",         "rk4"),
-}
 METHODS = [
-    # "euler",
+    "euler",
     "euler_kromer",
     "emp",
     "kd",
@@ -36,11 +30,17 @@ METHODS = [
 
 CASE_NAME = "Case_E"
 INT_BITS = 16
-FRAC_LIST = [8, 12, 16, 24, 32]
+FRAC_LIST = [
+    8,
+    12,
+    16,
+    24,
+    32
+]
 REF_FRAC = 64
 
 H = 2.0 ** -8                 # одинаковый шаг для эталона и текущего расчёта
-T = 2000.0                     # время счёта (см. замечание про скорость)
+T = 2000.0                     # время интегрирования
 U0 = (1.0, 1.0, 1.0)
 START_PARAMS = (1.0, 1.0, 1.0)
 
@@ -65,86 +65,39 @@ variables = [          # (индекс, имя, папка, ylim)
 ]
 
 save_folder = "bifurcation_plots_frac"
-N_PROC = os.cpu_count()
 
 
-# ============================================================
-# Расчёт одной точки (выполняется в процессе-воркере)
-# ============================================================
-def _load_method(name):
-    mod, func = METHOD_IMPORTS[name]
-    return getattr(importlib.import_module(mod), func)
-
-
-def _run_point(task):
-    """Одна траектория целиком в FixedNum."""
-    method_name, fb, which, k, value = task
-
-    from sprott_e.system import set_format, num, coefs, make_f
-    set_format(INT_BITS, fb)
-
-    # шаг и параметры системы: FixedNum в формате (INT_BITS, fb)
-    h = num(H)
-    assert float(h) == H, f"h не представим точно при frac={fb}"
-
-    p = list(START_PARAMS)
-    p[which] = value
-    P = coefs(*p)                        # (a1, a2, a3) как FixedNum
-    f = make_f(P)
-
-    method = _load_method(method_name)
-    # метод принимает h числом и сам делает num(H), это то же значение, что и h выше
-    _, traj = method(f, U0, 0.0, T, H)   # traj: список кортежей FixedNum
-
-    param_q = float(P[which])            # квантованное значение параметра для оси x
-    limit = num(DIV_LIMIT)
-
-    # расходимость: сравнение в FixedNum
-    if any(abs(v) >= limit for u in traj for v in u):
-        return k, "diverged", param_q, [[], [], []]
-
-    seg = traj[int(round(len(traj) * TRANSIENT)):]
-
-    # залипание: последние состояния совпадают
-    last = seg[-1]
-    if all(all(a == b for a, b in zip(u, last)) for u in seg[-50:]):
-        return k, "stuck", param_q, [[], [], []]
-
-    # пики: сравнение FixedNum, во float только сохраняемое значение
-    peaks = [[], [], []]
-    for c in range(3):
-        for i in range(1, len(seg) - 1):
-            a, b, nxt = seg[i - 1][c], seg[i][c], seg[i + 1][c]
-            if b > a and b >= nxt:
-                peaks[c].append(float(b))
-        peaks[c] = peaks[c][-MAX_PEAKS:]
-
-    status = "ok" if peaks[0] else "no_peaks"
-    return k, status, param_q, peaks
-
-
-def scan(pool, method_name, values, which, fb):
-    """Диаграмма для всех значений параметра -> {переменная: (param, peaks)}."""
-    from collections import Counter
-    tasks = [(method_name, fb, which, k, float(v)) for k, v in enumerate(values)]
-    per_var = [([], []) for _ in range(3)]
-    stat = Counter()
-    t0 = time.perf_counter()
-
-    for done, (k, status, param_q, peaks) in enumerate(
-            pool.imap_unordered(_run_point, tasks), 1):
-        stat[status] += 1
-        for c in range(3):
-            per_var[c][0].append(np.full(len(peaks[c]), param_q))
-            per_var[c][1].append(np.asarray(peaks[c], dtype=float))
-        if done % max(1, len(tasks) // 10) == 0:
-            print(f"    {method_name} frac={fb}: {done}/{len(tasks)}, "
-                  f"{dict(stat)}, {time.perf_counter() - t0:.0f}s", flush=True)
+def scan(method_name, values, which, fb):
+    """Возвращает пары для максимумов и неподвижных состояний по каждой координате."""
+    started = time.perf_counter()
+    status, axis, peaks, counts, stationary = integrate(
+        method_name, values, which, int_bits=INT_BITS, frac_bits=fb, step=H,
+        duration=T, u0=U0, start_params=START_PARAMS, transient=TRANSIENT,
+        max_peaks=MAX_PEAKS, div_limit=DIV_LIMIT,
+    )
+    stat = Counter(STATUS_NAMES[code] for code in status)
+    print(f"    {method_name} frac={fb}: {len(values)}/{len(values)}, "
+          f"{dict(stat)}, {time.perf_counter() - started:.2f}s", flush=True)
 
     result = {}
+    stuck = status == STUCK
+    valid = (status != DIVERGED) & ~stuck
+    stationary_axis = axis[stuck]
     for c in range(3):
-        p, x = per_var[c]
-        result[c] = (np.concatenate(p), np.concatenate(x))
+        sizes = np.where(valid, np.minimum(counts[:, c], MAX_PEAKS), 0)
+        p = np.repeat(axis, sizes)
+        x = np.empty((int(sizes.sum()), peaks.shape[-1]), dtype=peaks.dtype)
+        offset = 0
+        for i in np.flatnonzero(sizes):
+            size = sizes[i]
+            start = counts[i, c] - size
+            x[offset:offset + size] = peaks[i, c].take(
+                np.arange(start, start + size), axis=0, mode="wrap",
+            )
+            offset += size
+        maxima = p, decode_peaks(x, INT_BITS, fb)
+        fixed_points = stationary_axis, decode_peaks(stationary[stuck, c], INT_BITS, fb)
+        result[c] = maxima, fixed_points
     return result
 
 
@@ -152,24 +105,25 @@ def scan(pool, method_name, values, which, fb):
 # График: эталон + текущая разрядность
 # ============================================================
 def plot_bifurcation(method, pname, params, vname, folder, ylim, fb, cur, ref):
-    mp, mx = cur
-    rp, rx = ref
-    dot = dict(marker=".", linestyle="none", markersize=1.5, markeredgewidth=0)
-
     plt.figure(figsize=(10, 6))
     plt.grid(True, alpha=0.3)
-    if len(rx):
-        plt.plot(rp, rx, color="red", alpha=0.4,
-                 label=f"{method} ref (frac={REF_FRAC})", **dot)
-    if len(mx):
-        plt.plot(mp, mx, color="blue", alpha=0.7,
-                 label=f"{method} frac={fb}", **dot)
+    for (maxima, fixed_points), label, color, alpha in (
+            (ref, f"Эталон frac={REF_FRAC}", "red", 0.4),
+            (cur, f"frac={fb}", "blue", 0.7)):
+        if maxima[1].size:
+            plt.plot(*maxima, ".", color=color, alpha=alpha, linestyle="none",
+                     markersize=1.5, markeredgewidth=0, label=f"{label} · максимумы")
+        else:
+            plt.plot([], [], color=color, linestyle="none", label=f"{label} · максимумов нет")
+        if fixed_points[1].size:
+            plt.plot(*fixed_points, "x", color=color, alpha=alpha, linestyle="none",
+                     markersize=2.8, markeredgewidth=0.7, label=f"{label} · залипание")
 
     plt.xlabel(pname)
-    plt.ylabel(f"Экстремумы {vname}")
+    plt.ylabel(vname)
     plt.title(f"Sprott {CASE_NAME}: {pname}, {method}, "
               f"frac={fb} vs ref={REF_FRAC}, переменная {vname}")
-    plt.legend(loc="best", markerscale=6, fontsize=8)
+    plt.legend(loc="best", markerscale=3, fontsize=8)
     plt.xlim(min(params), max(params))
     if ylim is not None:
         plt.ylim(*ylim)
@@ -185,25 +139,26 @@ def plot_bifurcation(method, pname, params, vname, folder, ylim, fb, cur, ref):
 # ============================================================
 # Основной цикл
 # ============================================================
-if __name__ == "__main__":
+def main():
     total = len(METHODS) * len(parameters) * len(variables) * len(FRAC_LIST)
     print(f"Ожидается графиков: {total}")
 
-    with Pool(N_PROC) as pool:
-        for method in METHODS:
-            print(f"\n=== Метод {method} ===")
-            for which, (pname, pvals) in enumerate(parameters):
-                print(f"  Параметр {pname}: эталон frac={REF_FRAC}...")
-                ref = scan(pool, method, pvals, which, REF_FRAC)
+    for method in METHODS:
+        print(f"\n=== Метод {method} ===")
+        for pname, pvals in parameters:
+            which = ("a1", "a2", "a3").index(pname)
+            print(f"  Параметр {pname}: эталон frac={REF_FRAC}...")
+            ref = scan(method, pvals, which, REF_FRAC)
 
-                for fb in FRAC_LIST:
-                    print(f"  Параметр {pname}: frac={fb}...")
-                    try:
-                        cur = scan(pool, method, pvals, which, fb)
-                        for idx, vname, folder, ylim in variables:
-                            plot_bifurcation(method, pname, pvals, vname, folder,
-                                             ylim, fb, cur[idx], ref[idx])
-                    except Exception as e:
-                        print(f"Ошибка: {pname} frac={fb}: {e}")
+            for fb in FRAC_LIST:
+                print(f"  Параметр {pname}: frac={fb}...")
+                cur = scan(method, pvals, which, fb)
+                for idx, vname, folder, ylim in variables:
+                    plot_bifurcation(method, pname, pvals, vname, folder,
+                                     ylim, fb, cur[idx], ref[idx])
 
     print("\nГотово.")
+
+
+if __name__ == "__main__":
+    main()

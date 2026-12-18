@@ -1,106 +1,101 @@
-from sprott_e import make_f, to_numpy, rk4
-from sprott_e.KD import kd as method, NAME_ERROR
+"""Трёхмерные фазовые портреты Sprott Case E с фиксированной точкой."""
 
-import numpy as np
+from pathlib import Path
+
 import matplotlib.pyplot as plt
+import numpy as np
+from numba import njit
 
-T = 1000
-T_ERR = 2.0
-
-f = make_f()
-
-
-def reference(u0, t_end, h):
-    if method != rk4:
-        return to_numpy(rk4(f, u0, 0.0, t_end, h)[1])
-    return to_numpy(rk4(f, u0, 0.0, t_end, h / 2)[1])[::2]
+from sprott_e.bifurcation_kernel import (
+    DIVERGED, METHODS, OK, STUCK, _compile_dynamics, _encode, _prepare_steps,
+    _raw, _validate_scan, decode_peaks,
+)
+from sprott_e.lyapunov import FRAC_LIST, INT_BITS, REF_FRAC
 
 
-def error_curve(u0, t_end, h):
-    t_h, traj = method(f, u0, 0.0, t_end, h)
-    u_h = to_numpy(traj)
-    return t_h, np.linalg.norm(u_h - reference(u0, t_end, h), np.inf, axis=1)
+PARAMS = (1.0, 1.0, 1.0)
+U0 = (1.0, 1.0, 1.0)
+H = 3.0 * 2.0 ** -7
+T = 1000.0
+TRANSIENT = 0.0
+DIV_LIMIT = 100.0
+FRACTIONS = (*FRAC_LIST, REF_FRAC)
+SAVE_FOLDER = Path("phase_portraits")
 
 
-if __name__ == '__main__':
+def trajectory(method, frac_bits, *, step=H, duration=T, transient=TRANSIENT):
+    """Возвращает состояние расчёта и точки фазовой траектории после переходного участка."""
+    _validate_scan(INT_BITS, frac_bits, duration, transient, 1, DIV_LIMIT)
+    bits = INT_BITS + frac_bits
+    coefficients, shifts, negatives, invalid, effective = _prepare_steps(
+        method, np.array([step]), INT_BITS, frac_bits, (PARAMS[1],),
+    )
+    if invalid[0] != OK:
+        raise ValueError(f"Недопустимый шаг при frac={frac_bits}")
+    n = round(duration / effective[0])
+    cut = int(n * transient)
+    constant_step = None if method == "kd" else step
+    advance, diverged, _, _, decode, store, words, load_step, fixed_step = _compile_dynamics(
+        method, INT_BITS, frac_bits, constant_step, DIV_LIMIT,
+    )
+    settings = _encode([_raw(v, INT_BITS, frac_bits) for v in (*U0, *PARAMS)], bits)
 
-    # Фазовый портрет
-    # Возмущение ~ разрешение формата (2^-24), чтобы было представимо в FixedNum
-    u0_list = [(1, 1, 1)]
-    colors = ['darkred', 'navy', 'darkgreen', 'darkorange', 'purple']
+    @njit
+    def run(settings, coefficients, shifts, negatives):
+        state = decode(settings, 0), decode(settings, 1), decode(settings, 2)
+        params = decode(settings, 3), decode(settings, 4), decode(settings, 5)
+        step_data = (load_step(coefficients, shifts, negatives, 0)
+                     if fixed_step is None else fixed_step)
+        raw = np.empty((n - cut + 1, 3, words), dtype=np.uint64)
+        for i in range(n + 1):
+            if diverged(state):
+                return DIVERGED, raw[:0]
+            if i >= cut:
+                for c in range(3):
+                    store(raw[i - cut], c, state[c])
+            if i == n:
+                break
+            next_state = advance(state, params, step_data)
+            if next_state == state:
+                for c in range(3):
+                    store(raw[0], c, state[c])
+                return STUCK, raw[:1]
+            state = next_state
+        return OK, raw
 
-    fig = plt.figure(figsize=(9, 7))
-    ax = fig.add_subplot(111, projection='3d')
-    for u0, c in zip(u0_list, colors):
-        _, traj = method(f, u0, 0.0, T, 0.01)
-        u = to_numpy(traj)
+    status, raw = run(settings, coefficients, shifts, negatives)
+    points = decode_peaks(raw.reshape(-1, words), INT_BITS, frac_bits).reshape(-1, 3)
+    return status, points
 
-        ax.plot(u[:, 0], u[:, 1], u[:, 2], lw=0.6, color=c, label=f'u0={u0}')
-        ax.scatter(*u0, color=c, s=30)
 
-    ax.set_xlabel('x')
-    ax.set_ylabel('y')
-    ax.set_zlabel('z')
+def save_portrait(method, frac_bits, status, points, *, step=H):
+    fig, ax = plt.subplots(figsize=(8, 6), subplot_kw={"projection": "3d"},
+                           layout="constrained")
+    if status == OK:
+        ax.plot(*points.T, linewidth=0.55, color="tab:blue")
+    elif status == STUCK:
+        ax.scatter(*points[0], color="tab:blue", s=32)
+        ax.text2D(0.02, 0.96, "Неподвижное состояние", transform=ax.transAxes)
+    else:
+        ax.text2D(0.5, 0.55, f"Достигнут порог {DIV_LIMIT:g}",
+                  ha="center", transform=ax.transAxes)
 
-    ax.legend(fontsize=8)
-    plt.show()
+    ax.set(xlabel="x", ylabel="y", zlabel="z")
+    ax.set_title(f"Sprott E · фазовый портрет · {method}\n"
+                 f"frac={frac_bits}, h={step:g}, НУ={U0}")
+    path = SAVE_FOLDER / method / f"Case_E_phase_{method}_{frac_bits}_frac.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=300)
+    plt.close(fig)
+    print(f"  Сохранён {path}", flush=True)
 
-    # Зависимости переменных от времени
-    u0 = u0_list[0]
-    t, traj = method(f, u0, 0.0, T, 0.05)
-    u = to_numpy(traj)
 
-    fig_t, axes = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
-    labels = ['x(t)', 'y(t)', 'z(t)']
-    colors_t = ['darkred', 'navy', 'darkgreen']
+def main():
+    for method in METHODS:
+        for frac_bits in FRACTIONS:
+            status, points = trajectory(method, frac_bits)
+            save_portrait(method, frac_bits, status, points)
 
-    for i, ax_i in enumerate(axes):
-        ax_i.plot(t, u[:, i], color=colors_t[i], lw=0.8)
-        ax_i.set_ylabel(labels[i])
-        ax_i.grid(True, which='both', ls=':')
 
-    axes[-1].set_xlabel('t')
-    fig_t.suptitle(f'Зависимости от времени, u0={tuple(u0)}')
-    plt.tight_layout()
-    plt.show()
-
-    hs = 0.25 / 2.0 ** np.arange(5)
-
-    # График ошибки от времени
-    fig_e, ax_e = plt.subplots(figsize=(8, 6))
-    for h in hs[:4]:
-        t_h, e_h = error_curve(u0, T_ERR, h)
-        ax_e.semilogy(t_h[1:], e_h[1:], lw=1.2, label=f'h = {h:.5f}')
-    ax_e.set_xlabel('t')
-    ax_e.set_ylabel('Ошибка')
-    ax_e.set_title(f'{NAME_ERROR}: зависимость от времени')
-    ax_e.grid(True, which='both', ls=':')
-    ax_e.legend()
-    plt.show()
-
-    # Порядок метода на отрезке [0, T_ERR]
-    errs = np.array([error_curve(u0, T_ERR, h)[1][-1] for h in hs])
-
-    # Порядок метода
-    p_pairs = np.log2(errs[:-1] / errs[1:])
-    p_fit = p_pairs.mean()
-
-    print(f"Оценка порядка на отрезке")
-    print("h          E(h)        p = log2(E(h)/E(h/2))")
-    for i, h in enumerate(hs):
-        p_str = f"{p_pairs[i]:.4f}" if i < len(p_pairs) else "  ---"
-        print(f"{h:<10.5f} {errs[i]:>11.3e}   {p_str}")
-    print(f"\nПорядок метода (среднее по парам): {p_fit:.4f}")
-
-    # График ошибки от шага
-    fig, ax = plt.subplots(figsize=(8, 6))
-    ax.loglog(hs, errs, 'o-', color='darkred', label=NAME_ERROR)
-    ax.loglog(hs, errs[0] * (hs / hs[0]) ** p_fit, '--', color='gray',
-              label=f'Наклон p = {p_fit:.3f}')
-
-    ax.set_xlabel('Шаг h')
-    ax.set_ylabel('Глобальная ошибка')
-    ax.set_title('Порядок метода')
-    ax.grid(True, which='both', ls=':')
-    ax.legend()
-    plt.show()
+if __name__ == "__main__":
+    main()
